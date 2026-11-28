@@ -15,11 +15,10 @@ import os
 import httpx
 from pydantic import BaseModel, Field, EmailStr
 from typing import Optional
-import time
 import fastapi
 import starlette
-import base64
-import json
+from google.auth.transport.requests import Request as GoogleAuthRequest
+from google.oauth2 import id_token
 
 # Load environment variables from .env file FIRST and FOREMOST
 load_dotenv()
@@ -147,37 +146,32 @@ async def auth_callback(request: Request):
         token_response.raise_for_status()
         token_data = token_response.json()
 
-    print("\n--- Manual Token Exchange Result ---")
-    print(f"Full Token Data: {token_data}")
-    if 'id_token' in token_data:
-        print(f"ID Token Found: {token_data['id_token'][:50]}...")
-        try:
-            id_token_payload_b64 = token_data['id_token'].split('.')[1]
-            id_token_payload_b64 += '=' * (-len(id_token_payload_b64) % 4)
-            decoded_payload = json.loads(base64.urlsafe_b64decode(id_token_payload_b64))
-            print(f"Decoded ID Token Payload: {json.dumps(decoded_payload, indent=2)}")
+    id_token_value = token_data.get("id_token")
+    if not id_token_value:
+        raise HTTPException(status_code=401, detail="Authentication failed: ID token missing.")
 
-            if decoded_payload.get('iss') != "https://accounts.google.com":
-                raise HTTPException(status_code=401, detail="Invalid ID Token Issuer.")
-            if decoded_payload.get('aud') != GOOGLE_CLIENT_ID:
-                raise HTTPException(status_code=401, detail="Invalid ID Token Audience.")
-            if time.time() > decoded_payload.get('exp', 0):
-                raise HTTPException(status_code=401, detail="ID Token Expired.")
+    try:
+        verified_payload = id_token.verify_oauth2_token(
+            id_token_value, GoogleAuthRequest(), GOOGLE_CLIENT_ID
+        )
+    except Exception:
+        raise HTTPException(status_code=401, detail="Authentication failed: invalid Google ID token.")
 
-            user_info_from_google = decoded_payload
-            user_data_for_session = {
-                'id': user_info_from_google['sub'],
-                'google_id': user_info_from_google['sub'],
-                'email': user_info_from_google['email'],
-                'name': user_info_from_google.get('name', user_info_from_google['email']),
-                'picture': user_info_from_google.get('picture')
-            }
-            request.session['user'] = user_data_for_session
+    if not verified_payload.get("email_verified"):
+        raise HTTPException(status_code=401, detail="Authentication failed: Google email is not verified.")
 
-        except Exception as decode_e:
-            raise HTTPException(status_code=401, detail=f"Authentication failed: ID Token decode/validation error: {decode_e}")
-    else:
-        raise HTTPException(status_code=401, detail="Authentication failed: ID Token not found in response.")
+    subject = verified_payload.get("sub")
+    email = verified_payload.get("email")
+    if not subject or not email:
+        raise HTTPException(status_code=401, detail="Authentication failed: required identity claims missing.")
+
+    request.session["user"] = {
+        "id": subject,
+        "google_id": subject,
+        "email": email,
+        "name": verified_payload.get("name", email),
+        "picture": verified_payload.get("picture"),
+    }
 
     return RedirectResponse(url="/dashboard")
 
